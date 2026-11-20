@@ -28,6 +28,16 @@
 @property NSMenuItem *remainingItem;
 @property NSMenuItem *progressItem;
 @property NSString *currentPlaybackPath;
+@property NSString *toolsPath;
+@property NSString *pendingTitle;
+@property NSArray<NSString *> *pendingArguments;
+@property NSArray<NSString *> *lastPlaybackArguments;
+@property BOOL retriedAfterUpdate;
+@property BOOL toolsBusy;
+@property BOOL forceUpdatePending;
+@property BOOL stoppingPlayback;
+@property (strong) dispatch_queue_t toolsQueue;
+@property NSTimer *toolsTimer;
 @end
 
 @implementation AppDelegate
@@ -39,6 +49,8 @@
     self.repositoryPath = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"RepositoryPath"];
     self.songsPath = [self.repositoryPath stringByAppendingPathComponent:@"data/bgm-list.json"];
     self.logPath = [self defaultLogPath];
+    self.toolsPath = [self defaultToolsPath];
+    self.toolsQueue = dispatch_queue_create("local.bgm-manager.tools", DISPATCH_QUEUE_SERIAL);
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     self.statusItem.button.title = @"♫";
     [self setupMainMenu];
@@ -46,11 +58,24 @@
     [self rebuildMenu];
     self.refreshTimer = [NSTimer timerWithTimeInterval:1 target:self selector:@selector(updateStatusTitle) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.refreshTimer forMode:NSRunLoopCommonModes];
+    // A menu-bar app can stay alive for weeks, so checking only at launch
+    // is not enough: re-check every 24 hours while running. The check is
+    // cheap (it only updates when the last check is over a week old) and
+    // it skips while music is playing.
+    self.toolsTimer = [NSTimer timerWithTimeInterval:24 * 3600 target:self selector:@selector(toolsTimerFired) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.toolsTimer forMode:NSRunLoopCommonModes];
+    [self maintainToolsWithForce:NO];
+}
+
+- (void)toolsTimerFired {
+    if (self.mpvTask.isRunning) return;
+    [self maintainToolsWithForce:NO];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [self stopPlayback];
     [self.refreshTimer invalidate];
+    [self.toolsTimer invalidate];
 }
 
 - (void)loadSongs {
@@ -81,6 +106,22 @@
     if (![fileManager fileExistsAtPath:self.songsPath]) {
         [@"[]\n" writeToFile:self.songsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
+}
+
+- (NSString *)defaultToolsPath {
+    NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"BGMManager/bin"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:support withIntermediateDirectories:YES attributes:nil error:nil];
+    return support;
+}
+
+- (NSString *)managedToolPath:(NSString *)name {
+    return [self.toolsPath stringByAppendingPathComponent:name];
+}
+
+- (NSString *)resolvedYtDlpPath {
+    NSString *managed = [self managedToolPath:@"yt-dlp"];
+    if ([[NSFileManager defaultManager] isExecutableFileAtPath:managed]) return managed;
+    return [self executablePathForName:@"yt-dlp"];
 }
 
 - (NSString *)defaultLogPath {
@@ -123,6 +164,12 @@
     self.nowPlayingItem = nil;
     self.remainingItem = nil;
     self.progressItem = nil;
+    if (self.toolsBusy) {
+        NSMenuItem *updating = [[NSMenuItem alloc] initWithTitle:self.pendingTitle ? @"Preparing playback tools…" : @"Updating playback tools…" action:nil keyEquivalent:@""];
+        updating.enabled = NO;
+        [menu addItem:updating];
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
     if (self.currentTitle) {
         self.nowPlayingItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
         self.nowPlayingItem.enabled = NO;
@@ -186,7 +233,7 @@
         self.statusItem.button.title = [self compactStatusTitle];
         [self updatePlaybackMenuItems];
     } else {
-        self.statusItem.button.title = @"♫";
+        self.statusItem.button.title = self.toolsBusy ? @"♫ ↓" : @"♫";
     }
 }
 
@@ -298,27 +345,38 @@
 }
 
 - (void)startPlayback:(NSString *)title arguments:(NSArray<NSString *> *)arguments {
+    self.retriedAfterUpdate = NO;
+    [self requestPlayback:title arguments:arguments];
+}
+
+- (void)requestPlayback:(NSString *)title arguments:(NSArray<NSString *> *)arguments {
+    self.lastPlaybackArguments = arguments;
     [self stopPlayback];
     [[NSFileManager defaultManager] removeItemAtPath:self.socketPath error:nil];
     [self removeOversizedPlaybackLog];
 
     NSString *mpvPath = [self executablePathForName:@"mpv"];
-    NSString *ytDlpPath = [self executablePathForName:@"yt-dlp"];
+    NSString *ytDlpPath = [self resolvedYtDlpPath];
     if (!mpvPath || !ytDlpPath) {
-        NSString *missing = !mpvPath ? @"mpv" : @"yt-dlp";
-        [self showMessage:@"Can't Start Playback"
-                     info:[NSString stringWithFormat:@"%@ was not found. Run: brew install mpv yt-dlp", missing]];
+        // Tools are not ready yet (for example the first launch is still
+        // downloading them). Queue the request; maintainToolsWithForce:
+        // starts playback automatically once everything is in place, so
+        // the user never has to install or update anything by hand.
+        self.pendingTitle = title;
+        self.pendingArguments = arguments;
+        [self maintainToolsWithForce:NO];
         return;
     }
 
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:mpvPath];
     NSMutableDictionary *environment = [[[NSProcessInfo processInfo] environment] mutableCopy];
-    environment[@"PATH"] = @"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    environment[@"PATH"] = [NSString stringWithFormat:@"%@:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", self.toolsPath];
     task.environment = environment;
     NSMutableArray *args = [@[
         @"--no-config", @"--no-video", @"--load-unsafe-playlists",
         @"--ytdl-format=ba[abr<128]/ba", @"--ytdl-raw-options=no-playlist=",
+        [NSString stringWithFormat:@"--script-opts=ytdl_hook-ytdl_path=%@", ytDlpPath],
         @"--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,reconnect_max_retries=3,reconnect_delay_total_max=15",
         @"--input-terminal=no", [NSString stringWithFormat:@"--input-ipc-server=%@", self.socketPath],
         @"--msg-level=all=warn", @"--force-window=no", @"--cache=yes", @"--cache-secs=120",
@@ -331,7 +389,29 @@
     __weak typeof(self) weakSelf = self;
     task.terminationHandler = ^(NSTask *finished) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            // If the state is already gone, playback was stopped on purpose
+            // (Stop, timer, quit, or replaced by a newer song): nothing to do.
+            if (weakSelf.stoppingPlayback) return;
+            if (!weakSelf.currentTitle || weakSelf.mpvTask != finished) {
+                if (weakSelf.mpvTask == finished) [weakSelf clearPlaybackState];
+                return;
+            }
+            NSTimeInterval elapsed = [weakSelf playbackElapsedDuration];
+            BOOL quickFailure = elapsed < 60 && weakSelf.playbackPosition < 10 && weakSelf.lastPlaybackArguments;
+            NSString *title = weakSelf.currentTitle;
+            NSArray<NSString *> *retryArguments = weakSelf.lastPlaybackArguments;
             [weakSelf clearPlaybackState];
+            if (quickFailure && !weakSelf.retriedAfterUpdate) {
+                // mpv died almost immediately, which almost always means the
+                // YouTube extractor went stale. Force-update the managed
+                // tools and retry the same song once, without asking the user.
+                weakSelf.retriedAfterUpdate = YES;
+                weakSelf.pendingTitle = title;
+                weakSelf.pendingArguments = retryArguments;
+                [weakSelf maintainToolsWithForce:YES];
+            } else if (quickFailure) {
+                [weakSelf showPlaybackFailure];
+            }
         });
     };
 
@@ -349,6 +429,207 @@
         [self clearPlaybackState];
         [self showMessage:@"Can't Start Playback" info:error.localizedDescription ?: @"mpv could not be started."];
     }
+}
+
+// MARK: - Playback tools (yt-dlp / deno / mpv) self-maintenance
+//
+// The app keeps its own copies of yt-dlp and deno under
+// ~/Library/Application Support/BGMManager/bin and maintains them itself:
+// first launch downloads them, a weekly check updates them, and a playback
+// that dies immediately forces an update plus one automatic retry.
+// The user never runs brew upgrade for playback again. mpv is the only
+// brew dependency left; if it is missing and Homebrew is present, the app
+// installs it the same way.
+
+- (void)maintainToolsWithForce:(BOOL)force {
+    if (self.toolsBusy) {
+        if (force) self.forceUpdatePending = YES;
+        return;
+    }
+    self.toolsBusy = YES;
+    [self rebuildMenu];
+    [self updateStatusTitle];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.toolsQueue, ^{
+        [weakSelf runToolsMaintenance:force];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.toolsBusy = NO;
+            if (weakSelf.forceUpdatePending) {
+                weakSelf.forceUpdatePending = NO;
+                [weakSelf maintainToolsWithForce:YES];
+                return;
+            }
+            [weakSelf rebuildMenu];
+            NSString *pendingTitle = weakSelf.pendingTitle;
+            NSArray<NSString *> *pendingArguments = weakSelf.pendingArguments;
+            if (!pendingTitle) return;
+            weakSelf.pendingTitle = nil;
+            weakSelf.pendingArguments = nil;
+            BOOL ready = [weakSelf executablePathForName:@"mpv"] != nil && [weakSelf resolvedYtDlpPath] != nil;
+            if (ready) {
+                [weakSelf requestPlayback:pendingTitle arguments:pendingArguments];
+            } else if (![weakSelf executablePathForName:@"mpv"] && ![weakSelf executablePathForName:@"brew"]) {
+                [weakSelf showMessage:@"Can't Start Playback"
+                                 info:@"mpv and Homebrew were not found. This one-time setup is still needed: install Homebrew, then run: brew install mpv"];
+            } else {
+                [weakSelf showMessage:@"Can't Start Playback"
+                                 info:@"Could not prepare the playback tools. Check the network connection and try again."];
+            }
+        });
+    });
+}
+
+- (void)runToolsMaintenance:(BOOL)force {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    [fileManager createDirectoryAtPath:self.toolsPath withIntermediateDirectories:YES attributes:nil error:nil];
+
+    // yt-dlp: the official standalone binary, because it can update itself
+    // with -U (a Homebrew install cannot).
+    NSString *ytDlpPath = [self managedToolPath:@"yt-dlp"];
+    BOOL ytDlpInstalled = [fileManager isExecutableFileAtPath:ytDlpPath];
+    if (!ytDlpInstalled) {
+        ytDlpInstalled = [self downloadToolFromURL:@"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" name:@"yt-dlp"];
+    }
+    if (ytDlpInstalled) {
+        NSDate *lastCheck = [[NSUserDefaults standardUserDefaults] objectForKey:@"BGMToolsLastCheck"];
+        BOOL stale = ![lastCheck isKindOfClass:[NSDate class]] || -[lastCheck timeIntervalSinceNow] > 7 * 24 * 3600;
+        if (force || stale) {
+            if (![self runToolAtPath:ytDlpPath arguments:@[@"-U"]]) {
+                // Self-update failed: fall back to a fresh download.
+                [fileManager removeItemAtPath:ytDlpPath error:nil];
+                [self downloadToolFromURL:@"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" name:@"yt-dlp"];
+            }
+            [[NSUserDefaults standardUserDefaults] setObject:[NSDate date] forKey:@"BGMToolsLastCheck"];
+        }
+    }
+
+    [self ensureDeno];
+
+    // mpv rarely needs updates, but if it vanished (new machine, brew
+    // cleanup), reinstall it through the user's existing Homebrew.
+    if (![self executablePathForName:@"mpv"]) {
+        NSString *brewPath = [self executablePathForName:@"brew"];
+        if (brewPath) [self runToolAtPath:brewPath arguments:@[@"install", @"mpv"]];
+    }
+}
+
+- (void)ensureDeno {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *denoPath = [self managedToolPath:@"deno"];
+    if (![fileManager isExecutableFileAtPath:denoPath]) {
+        // A brew-installed deno also satisfies yt-dlp; only download our own
+        // copy when there is none anywhere.
+        if ([self executablePathForName:@"deno"]) return;
+        [self downloadDeno];
+        return;
+    }
+    NSString *version = [self denoVersionAtPath:denoPath];
+    if (version && [version compare:@"2.3.0" options:NSNumericSearch] != NSOrderedAscending) return;
+    // Too old (or unreadable): try the built-in upgrader, then a fresh copy.
+    if ([self runToolAtPath:denoPath arguments:@[@"upgrade"]]) {
+        version = [self denoVersionAtPath:denoPath];
+        if (version && [version compare:@"2.3.0" options:NSNumericSearch] != NSOrderedAscending) return;
+    }
+    [fileManager removeItemAtPath:denoPath error:nil];
+    [self downloadDeno];
+}
+
+- (BOOL)downloadDeno {
+#if defined(__arm64__)
+    NSString *asset = @"deno-aarch64-apple-darwin.zip";
+#else
+    NSString *asset = @"deno-x86_64-apple-darwin.zip";
+#endif
+    NSString *zipPath = [self.toolsPath stringByAppendingPathComponent:@".deno-download.zip"];
+    NSString *extractPath = [self.toolsPath stringByAppendingPathComponent:@".deno-extract"];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    [fileManager removeItemAtPath:zipPath error:nil];
+    [fileManager removeItemAtPath:extractPath error:nil];
+    BOOL ok = [self runToolAtPath:@"/usr/bin/curl" arguments:@[@"-fsSL", @"--retry", @"2", @"-o", zipPath,
+        [NSString stringWithFormat:@"https://github.com/denoland/deno/releases/latest/download/%@", asset]]];
+    if (ok) ok = [self runToolAtPath:@"/usr/bin/ditto" arguments:@[@"-x", @"-k", zipPath, extractPath]];
+    NSString *extracted = [extractPath stringByAppendingPathComponent:@"deno"];
+    if (ok) ok = [fileManager isExecutableFileAtPath:extracted] || [fileManager fileExistsAtPath:extracted];
+    if (ok) ok = [self installToolFromPath:extracted name:@"deno"];
+    [fileManager removeItemAtPath:zipPath error:nil];
+    [fileManager removeItemAtPath:extractPath error:nil];
+    return ok;
+}
+
+- (BOOL)downloadToolFromURL:(NSString *)url name:(NSString *)name {
+    NSString *tempPath = [self.toolsPath stringByAppendingPathComponent:[NSString stringWithFormat:@".%@-download", name]];
+    [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+    if (![self runToolAtPath:@"/usr/bin/curl" arguments:@[@"-fsSL", @"--retry", @"2", @"-o", tempPath, url]]) return NO;
+    BOOL ok = [self installToolFromPath:tempPath name:name];
+    [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+    return ok;
+}
+
+- (BOOL)installToolFromPath:(NSString *)sourcePath name:(NSString *)name {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *destination = [self managedToolPath:name];
+    [fileManager removeItemAtPath:destination error:nil];
+    if (![fileManager moveItemAtPath:sourcePath toPath:destination error:nil]) return NO;
+    [fileManager setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:destination error:nil];
+    // Files fetched by curl normally carry no quarantine flag, but clear it
+    // if present so Gatekeeper never blocks the tool the user never sees.
+    [self runToolAtPath:@"/usr/bin/xattr" arguments:@[@"-d", @"com.apple.quarantine", destination]];
+    return [fileManager isExecutableFileAtPath:destination];
+}
+
+- (NSString *)denoVersionAtPath:(NSString *)path {
+    NSString *output = [self outputFromToolAtPath:path arguments:@[@"--version"]];
+    NSString *firstLine = [output componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]].firstObject;
+    if (![firstLine hasPrefix:@"deno "]) return nil;
+    NSString *version = [[firstLine substringFromIndex:5] componentsSeparatedByString:@" "].firstObject;
+    return version.length > 0 ? version : nil;
+}
+
+- (BOOL)runToolAtPath:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:path];
+    task.arguments = arguments;
+    NSMutableDictionary *environment = [[[NSProcessInfo processInfo] environment] mutableCopy];
+    environment[@"PATH"] = [NSString stringWithFormat:@"%@:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", self.toolsPath];
+    task.environment = environment;
+    // Output goes nowhere: some of these tools (brew install) print far
+    // more than a pipe buffer, and reading only after exit would deadlock.
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) return NO;
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+
+- (NSString *)outputFromToolAtPath:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:path];
+    task.arguments = arguments;
+    NSMutableDictionary *environment = [[[NSProcessInfo processInfo] environment] mutableCopy];
+    environment[@"PATH"] = [NSString stringWithFormat:@"%@:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", self.toolsPath];
+    task.environment = environment;
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *error = nil;
+    if (![task launchAndReturnError:&error]) return nil;
+    // Read before waiting: the pipe reaches EOF when the tool exits, and
+    // draining it first keeps a chatty tool from blocking on a full pipe.
+    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) return nil;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+- (void)showPlaybackFailure {
+    NSString *tail = @"";
+    NSString *log = [NSString stringWithContentsOfFile:self.logPath encoding:NSUTF8StringEncoding error:nil];
+    if (log.length > 0) {
+        tail = [log substringFromIndex:MAX(0, (NSInteger)log.length - 1200)];
+    }
+    [self showMessage:@"Playback Failed"
+                 info:tail.length > 0 ? tail : @"mpv stopped immediately and wrote no log. The song URL may have been removed."];
 }
 
 - (void)scheduleStopTimer {
@@ -382,10 +663,15 @@
 }
 
 - (void)stopAction {
+    // Also cancel a queued (re)start: Stop must win over a pending
+    // first-launch start or an automatic retry.
+    self.pendingTitle = nil;
+    self.pendingArguments = nil;
     [self stopPlayback];
 }
 
 - (void)stopPlayback {
+    self.stoppingPlayback = YES;
     [self.stopTimer invalidate];
     self.stopTimer = nil;
     NSTask *task = self.mpvTask;
@@ -409,6 +695,7 @@
         [task waitUntilExit];
     }
     [self clearPlaybackState];
+    self.stoppingPlayback = NO;
 }
 
 - (void)clearPlaybackState {
@@ -495,11 +782,14 @@
 }
 
 - (NSString *)titleForURL:(NSString *)url {
-    NSString *ytDlpPath = [self executablePathForName:@"yt-dlp"];
+    NSString *ytDlpPath = [self resolvedYtDlpPath];
     if (!ytDlpPath) return nil;
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:ytDlpPath];
     task.arguments = @[@"--no-playlist", @"--get-title", url];
+    NSMutableDictionary *environment = [[[NSProcessInfo processInfo] environment] mutableCopy];
+    environment[@"PATH"] = [NSString stringWithFormat:@"%@:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", self.toolsPath];
+    task.environment = environment;
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = pipe;
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
