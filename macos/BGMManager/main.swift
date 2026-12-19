@@ -424,9 +424,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if busyMessage != nil {
             button.title = "♫ ↓"
         } else if currentTitle != nil {
+            // ▶ = playing, ❚❚ = paused (same marks as StudyTimer), so the
+            // state is readable at a glance; the glyph after it is progress.
             let percent = progressPercent()
             let glyph = percent < 25 ? "◔" : percent < 50 ? "◑" : percent < 75 ? "◕" : "●"
-            button.title = "♫ \(glyph)"
+            button.title = paused ? "♫ ❚❚" : "♫ ▶ \(glyph)"
         } else {
             button.title = "♫"
         }
