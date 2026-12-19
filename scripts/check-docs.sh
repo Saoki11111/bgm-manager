@@ -39,5 +39,8 @@ check_pair "timer keeps elapsed playback" "開始からの合計時間として�
 check_pair "song list location" "songs.json" "songs.json"
 check_pair "cache location" "cache/<videoID>.m4a" "cacheDir"
 check_pair "direct links" "直リンク" "direct: true"
+check_pair "left click toggles playback" "左クリック" "statusButtonClicked"
+check_pair "right click opens menu" "右クリック" ".rightMouseUp"
+check_pair "cache survives restart" "ダウンロードは曲ごとに初回だけ" "isCached"
 
 echo "README contract checks passed."
