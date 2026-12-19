@@ -12,11 +12,14 @@ ICON_SOURCE="$SCRIPT_DIR/AppIcon.icns"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ICON_SOURCE" "$RESOURCES_DIR/AppIcon.icns"
 
-clang \
-    -fobjc-arc \
-    "$SCRIPT_DIR/App.m" \
+# Swift + AVFoundation only. No mpv, no Homebrew.
+# Uses the macOS SDK from Xcode Command Line Tools (xcode-select --install).
+swiftc -O \
+    -sdk "$(xcrun --show-sdk-path)" \
     -framework Cocoa \
-    -o "$MACOS_DIR/BGMManager"
+    -framework AVFoundation \
+    -o "$MACOS_DIR/BGMManager" \
+    "$SCRIPT_DIR/main.swift"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,7 +37,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>2.0</string>
     <key>RepositoryPath</key>
     <string>$REPO_DIR</string>
 </dict>
