@@ -90,6 +90,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var failObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
 
+    // Crossfade loop (local cache files only): near the end of the track a
+    // second player starts the same file from the top and the volumes
+    // cross, so the loop has no gap. The fade player becomes the main
+    // player when the fade completes, so every loop crossfades.
+    private var currentLocalURL: URL?    // set only for cached files
+    private var fadePlayer: AVPlayer?
+    private var fadeStatusObservation: NSKeyValueObservation?
+    private var crossfadeCheckTimer: Timer?
+    private var fadeTimer: Timer?
+    private var fadeDuration: TimeInterval = 6
+    private var fadeProgress: Double = 0
+
     // Timer (default: 3 hours, looping)
     private var timerEnabled = true
     private var timerDuration: TimeInterval = 10800
@@ -549,7 +561,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if song.checked && !song.isLive && isCached(song),
            let id = song.videoID ?? Self.videoID(from: song.url) {
-            startPlayer(url: cacheURL(for: id), isStream: false, generation: generation)
+            startPlayer(url: cacheURL(for: id), isStream: false, isLocalCache: true,
+                        generation: generation)
             return
         }
 
@@ -626,20 +639,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard generation == self.playGeneration else { return }
                     self.busyMessage = nil
                     self.startPlayer(url: self.cacheURL(for: videoID),
-                                     isStream: false, generation: generation)
+                                     isStream: false, isLocalCache: true, generation: generation)
                     self.rebuildMenu()
                 }
             }
         }
     }
 
-    private func startPlayer(url: URL, isStream: Bool, generation: Int) {
+    private func startPlayer(url: URL, isStream: Bool, isLocalCache: Bool = false,
+                             generation: Int) {
         guard generation == playGeneration else { return }
         teardownPlayer()
         let item = AVPlayerItem(url: url)
         let newPlayer = AVPlayer(playerItem: item)
         player = newPlayer
         currentIsStream = isStream
+        currentLocalURL = isLocalCache ? url : nil
         playerStartedAt = Date()
         if startedAt == nil {
             startedAt = Date()
@@ -647,6 +662,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pausedAt = nil
             paused = false
         }
+        attachObservers(to: item, generation: generation)
+        newPlayer.play()
+        if isLocalCache {
+            startCrossfadeCheck(generation: generation)
+        }
+        scheduleStopTimer()
+        rebuildMenu()
+    }
+
+    private func attachObservers(to item: AVPlayerItem, generation: Int) {
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
@@ -665,13 +690,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.itemDidFail(message: message, generation: generation)
             }
         }
-        newPlayer.play()
-        scheduleStopTimer()
-        rebuildMenu()
+    }
+
+    private func removeMainObservers() {
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+            endObserver = nil
+        }
+        if let observer = failObserver {
+            NotificationCenter.default.removeObserver(observer)
+            failObserver = nil
+        }
+        statusObservation?.invalidate()
+        statusObservation = nil
+    }
+
+    // MARK: Crossfade loop
+
+    /// Watches the cached track's position; when the remaining time drops
+    /// to the fade length, the next loop starts underneath and the volumes
+    /// cross. Runs for the whole playback so it also works when looping is
+    /// switched on mid-track.
+    private func startCrossfadeCheck(generation: Int) {
+        crossfadeCheckTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.crossfadeCheck(generation: generation)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        crossfadeCheckTimer = timer
+    }
+
+    private func crossfadeCheck(generation: Int) {
+        guard generation == playGeneration, !paused, loopCurrent,
+              fadePlayer == nil, let url = currentLocalURL,
+              let item = player?.currentItem else { return }
+        let duration = item.duration.seconds
+        let position = item.currentTime().seconds
+        guard duration.isFinite, duration > 0, position.isFinite else { return }
+        // About 6 seconds, shortened for short tracks.
+        let fade = min(6.0, duration / 4)
+        let remaining = duration - position
+        guard remaining <= fade, remaining > 0.2 else { return }
+        beginCrossfade(url: url, fadeLength: remaining, generation: generation)
+    }
+
+    private func beginCrossfade(url: URL, fadeLength: TimeInterval, generation: Int) {
+        let item = AVPlayerItem(url: url)
+        let next = AVPlayer(playerItem: item)
+        next.volume = 0
+        fadePlayer = next
+        fadeDuration = max(0.5, fadeLength)
+        fadeProgress = 0
+        fadeStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            guard observed.status == .failed else { return }
+            DispatchQueue.main.async {
+                // The next loop could not start; keep the current one at
+                // full volume and let the plain seek-loop handle the end.
+                self?.cancelCrossfade()
+            }
+        }
+        next.play()
+        fadeTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            self?.crossfadeTick(generation: generation)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fadeTimer = timer
+    }
+
+    private func crossfadeTick(generation: Int) {
+        guard generation == playGeneration else {
+            cancelCrossfade()
+            return
+        }
+        if paused { return }   // both players are paused; fade waits too
+        if !loopCurrent {
+            cancelCrossfade()
+            return
+        }
+        fadeProgress += 0.1 / fadeDuration
+        let progress = min(1, fadeProgress)
+        player?.volume = Float(1 - progress)
+        fadePlayer?.volume = Float(progress)
+        if progress >= 1 {
+            finishCrossfade(generation: generation)
+        }
+    }
+
+    /// The fade player becomes the main player; the check timer keeps
+    /// running, so the next loop crossfades again.
+    private func finishCrossfade(generation: Int) {
+        guard let next = fadePlayer, let item = next.currentItem else {
+            cancelCrossfade()
+            return
+        }
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+        fadeStatusObservation?.invalidate()
+        fadeStatusObservation = nil
+        removeMainObservers()
+        player?.pause()
+        player = next
+        fadePlayer = nil
+        next.volume = 1
+        if !paused { next.play() }
+        attachObservers(to: item, generation: generation)
+    }
+
+    private func cancelCrossfade() {
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+        fadeStatusObservation?.invalidate()
+        fadeStatusObservation = nil
+        fadePlayer?.pause()
+        fadePlayer = nil
+        fadeProgress = 0
+        player?.volume = 1
     }
 
     private func itemDidEnd(generation: Int) {
         guard generation == playGeneration, player != nil else { return }
+        if fadePlayer != nil {
+            // The old track ended mid-fade: the next loop is already
+            // playing underneath, so just promote it.
+            finishCrossfade(generation: generation)
+            return
+        }
         if !loopCurrent {
             stopPlayback()
             return
@@ -717,18 +861,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func teardownPlayer() {
-        if let observer = endObserver {
-            NotificationCenter.default.removeObserver(observer)
-            endObserver = nil
-        }
-        if let observer = failObserver {
-            NotificationCenter.default.removeObserver(observer)
-            failObserver = nil
-        }
-        statusObservation?.invalidate()
-        statusObservation = nil
+        crossfadeCheckTimer?.invalidate()
+        crossfadeCheckTimer = nil
+        cancelCrossfade()
+        removeMainObservers()
         player?.pause()
         player = nil
+        currentLocalURL = nil
         playerStartedAt = nil
     }
 
@@ -761,11 +900,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pausedAt = nil
             paused = false
             player.play()
+            fadePlayer?.play()
             scheduleStopTimer()
         } else {
             paused = true
             pausedAt = Date()
             player.pause()
+            fadePlayer?.pause()
             stopTimer?.invalidate()
             stopTimer = nil
         }

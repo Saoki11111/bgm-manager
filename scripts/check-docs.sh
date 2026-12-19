@@ -42,5 +42,6 @@ check_pair "direct links" "直リンク" "direct: true"
 check_pair "left click toggles playback" "左クリック" "statusButtonClicked"
 check_pair "right click opens menu" "右クリック" ".rightMouseUp"
 check_pair "cache survives restart" "ダウンロードは曲ごとに初回だけ" "isCached"
+check_pair "crossfade loop" "クロスフェード" "beginCrossfade"
 
 echo "README contract checks passed."
