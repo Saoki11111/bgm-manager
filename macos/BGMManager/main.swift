@@ -424,8 +424,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if busyMessage != nil {
             button.title = "♫ ↓"
         } else if currentTitle != nil {
-            // Two marks only: ● = playing, ❚❚ = paused.
-            button.title = paused ? "♫ ❚❚" : "♫ ●"
+            // Two marks only. While playing the second mark shows rough
+            // progress (◔ <25%, ◑ <50%, ◕ <75%, ● after that); paused is ❚❚.
+            if paused {
+                button.title = "♫ ❚❚"
+            } else {
+                let percent = progressPercent()
+                let glyph = percent < 25 ? "◔" : percent < 50 ? "◑" : percent < 75 ? "◕" : "●"
+                button.title = "♫ \(glyph)"
+            }
         } else {
             button.title = "♫"
         }
