@@ -70,6 +70,7 @@ struct Metadata {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private var statusMenu: NSMenu?
     private var songs: [Song] = []
 
     // Playback state
@@ -145,6 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loadSongs()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "♫"
+        // Left click toggles playback; right click (or Control-click) opens
+        // the menu. statusItem.menu stays nil so a left click never opens it.
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusButtonClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         rebuildMenu()
         let timer = Timer(timeInterval: 1, target: self, selector: #selector(refreshTick),
                           userInfo: nil, repeats: true)
@@ -286,9 +294,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(menuItem("Add URL...", symbol: "plus", action: #selector(addURL)))
         menu.addItem(menuItem("Quit", symbol: "power", action: #selector(quit)))
 
-        statusItem.menu = menu
+        statusMenu = menu
         updateStatusTitle()
         updatePlaybackMenuItems()
+    }
+
+    /// Left click: pause / resume, or start a shuffle pick when idle.
+    /// Right click or Control-click: show the menu.
+    @objc private func statusButtonClicked() {
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseUp
+            || event?.modifierFlags.contains(.control) == true
+        if wantsMenu {
+            rebuildMenu()
+            statusItem.menu = statusMenu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+            return
+        }
+        if player != nil {
+            togglePause()
+        } else if busyMessage == nil {
+            playShuffle()
+        }
     }
 
     private func songsMenu() -> NSMenu {
