@@ -26,7 +26,7 @@ check_pair "song management submenu" '`Edit Songs`' '"Edit Songs"'
 check_pair "song rename" '`Rename...`' '"Rename..."'
 check_pair "song delete" '`Delete...`' '"Delete..."'
 check_pair "three-hour default" "デフォルトでは、3時間タイマー" "timerDuration: TimeInterval = 10800"
-check_pair "compact status display" "状態だけを表示します" "updateStatusTitle"
+check_pair "compact status display" "ざっくりした進捗" "updateStatusTitle"
 check_pair "minimal low-memory concept" "コンセプトはミニマル、省メモリ" "AVPlayer"
 check_pair "audio-only cache" "音声のみを保存" "ba[ext=m4a][abr<=128]"
 check_pair "live resolved at play time" "ライブ配信は再生時に解決" "ba/b[height<=144]/b"
